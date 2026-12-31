@@ -1,21 +1,21 @@
 ---
 name: codex-worker
 description: >-
-  使用 Windows PowerShell 脚本将编码、重构、修复或代码调查委派给本机 Codex CLI（`codex exec`），并由主代理统筹复核与验收。
-  当用户要求派发给 Codex CLI / GPT CLI（如“让 Codex 写代码”、“派发给 Codex/GPT”、“用架构师+Codex 模式”、“delegate implementation to Codex”）时使用。
+  用 Windows PowerShell 脚本把写代码、重构、修复或代码调查的工作派给本机 Codex CLI（`codex exec`），主代理负责统筹、复核和验收。
+  当用户说“让 Codex 写代码”“派发给 Codex/GPT”“用架构师+Codex 模式”或“delegate implementation to Codex”时使用。
 ---
 
 # Codex Worker
 
-本技能供主代理统筹、验收和汇报。子代理执行已分配的任务时，以交接要求为准，不因读到本技能而承担主代理职责或自行继续委派。
+这个技能给主代理用，用来统筹派活、验收结果并向用户汇报。子代理如果读到这份文档，按交接要求干活就行，不要把自己当成主代理，也不要再往下转派。
 
-- **默认轻快开发（省 token）**：除非用户明确要求跑完整测试或深度压测，否则按“最快跑通、最少 token”推进；必要复核与检查仍按第 4、5 节执行。
+默认按轻快开发推进，也就是用最快跑通、最少 token 的方式干活。除非用户明确要求跑完整测试或深度压测，否则别主动加码；该做的复核和检查仍按第 4、5 节来。
 
 ## Windows 启动
 
-> **任务转入后台后等系统完成通知，绝对别轮询日志或任务状态（省 token）。** 不要调用 `manage_task`、`Get-Content`、`tail` 或定时器查进度；出现超时、空回报或状态异常时按第 3 节排查。
+> **任务转到后台后等系统完成通知就行，别轮询进度（省 token）。** 不要用 `manage_task`、`Get-Content`、`tail` 或定时器反复查状态；出现超时、空回报或状态异常时，再按第 3 节排查。
 
-在调用工具中设置 `WaitMsBeforeAsync: 10000`（这是宿主工具参数，不是脚本参数）。将示例中的 `<skill-dir>` 与 `<workspace-abs-path>` 换成实际绝对路径；本机 Windows `unelevated` 模式下 `workspace-write` 会拦编译或补丁，已授权的写入、编译或测试用第二条。
+调用终端工具时把 `WaitMsBeforeAsync` 设成 `10000`。这是外面调命令那个工具自己的参数，不是脚本参数。运行前把命令里的 `<skill-dir>`、`<workspace-abs-path>` 和 `<task-id>` 换成实际内容，目录用绝对路径。只读调查直接用第一条；已授权的写入、编译或测试用第二条，因为这台 Windows 平时是普通非管理员权限，用 `workspace-write` 沙盒会拦住编译和打补丁，所以这里传 `-Sandbox danger-full-access`。
 
 ```powershell
 # 只读调查（默认）
@@ -25,18 +25,27 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/run-codex.ps1
 pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/run-codex.ps1" -WorkDir "<workspace-abs-path>" -SpecFile "<workspace-abs-path>/.codex-tasks/<task-id>-spec.md" -SummaryFile "<workspace-abs-path>/.codex-tasks/<task-id>.md" -Sandbox danger-full-access
 ```
 
-## 参数与产物
+## 常用参数
 
-- `-Sandbox` 作用于 Codex 子进程，可选 `read-only`、`workspace-write`、`danger-full-access`，默认 `read-only`。只读模式仍写日志和摘要，不做快照，不调用 `git`，也不创建或清理 `-DiffFile`。
-- `-Model`、`-ReasoningEffort` 默认沿用 `~/.codex/config.toml`，需要覆盖时才传。续聊用 `-SessionId <uuid>`，取回执中的 `Session:`（从日志前 80 行提取）。
-- 非 Git 目录加 `-SkipGitCheck`。写入模式用系统临时目录里的 Git 仓库做快照，不在工作目录建 `.git`。另支持 `-Image`、`-LogFile`、`-DiffFile`。
-- 日志默认写到 `<task-id>.log`，最后回复写到 `-SummaryFile`。写入模式前后拍快照（临时文件放 `%TEMP%`，直接过滤 `.codex-tasks/`，不改 `.git/info/exclude`），有改动时导出 `<task-id>.patch`（含二进制；失败退出也会尝试导出）。若快照失败或跳过大于 1 MiB 的未跟踪文件（回执会标 `patch incomplete`），需人工核查被跳过的文件。输出路径不能是目录、不能互撞、也不能与 `-SpecFile` 相同。
+- `-Sandbox` 管 Codex 子进程的权限，可选 `read-only`、`workspace-write`、`danger-full-access`，默认是 `read-only`。只读模式仍会写日志和摘要，但不拍快照，不调用 `git`，也不创建或清理 `-DiffFile`。
+- `-Model` 和 `-ReasoningEffort` 默认继承 `~/.codex/config.toml` 里的配置，想临时换一个时再传。
+- `-SessionId <uuid>` 用来接着指定会话往下聊。编号从运行回执里的 `Session:` 字段拿，脚本会从日志前 80 行里提取出来。
+- 非 Git 目录要加 `-SkipGitCheck`。写入模式会在系统临时目录建一个临时 Git 仓库来拍快照，不会在工作目录里建 `.git`。
+- 需要附图时传 `-Image`；想自定义日志或补丁的输出路径，传 `-LogFile` 或 `-DiffFile`。
 
-## Codex 执行与检查
+## 输出文件与快照
 
-- 在任务说明里约束 Codex：未获授权不执行 `git commit`、`git push`、`git reset --hard` 或 `git checkout --`，否则会干扰前后快照计算补丁；主代理自己未经用户要求也不要 `git commit` 或 `git push`。
-- 同一工作树内的写入任务必须串行；需要并行写入时使用独立 Git worktree。
-- 完成后先看回执 `--stat`，再核对 `.patch`，按第 4、5 节复核和验收（大补丁可交给独立子代理审查）。需要返工时带上具体 `文件:行号`，用 `-SessionId` 续聊；卡住时上报用户处理。
+默认情况下，日志写到 `<task-id>.log`，Codex 的最后回复写到 `-SummaryFile`。这些输出路径不能是目录，彼此不能指向同一路径，也不能和 `-SpecFile` 相同。
+
+写入模式靠前后对比算出改动：脚本在 Codex 开跑前和结束后各拍一次快照，有改动就导出 `<task-id>.patch`（里面会包含二进制文件）。就算 Codex 失败退出，脚本也会尝试导出。
+
+拍照产生的临时文件都放在 `%TEMP%` 里，脚本会直接跳过 `.codex-tasks/`，不会改你项目的 `.git/info/exclude`。如果拍照失败，回执会打印 `warning`；如果跳过大于 1 MiB、还没交给 Git 管的新文件，回执会标 `patch incomplete`，这时要人工检查被跳过的文件。
+
+## 派活与验收
+
+- **未获授权时，在任务说明里写明让 Codex 不要执行 `git commit`、`git push`、`git reset --hard` 或 `git checkout --`。** 这些命令会打乱运行前后的快照，导出的补丁就会对不上。主代理自己未经用户要求，也不要执行 `git commit` 或 `git push`。
+- **同一份工作目录里的写入任务必须排队串行。** 需要同时写的话，各自切到独立的 Git worktree 里做。
+- 跑完先看回执里的 `--stat` 了解改了哪些文件，再看 `.patch` 核对具体改动，按第 4、5 节复核和验收；改动太大时可以交给独立子代理看。要返工就带上具体的 `文件:行号`，用 `-SessionId` 接着聊；卡住了就交给用户处理。
 
 ## 1. 执行与授权
 
