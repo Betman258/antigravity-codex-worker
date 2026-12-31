@@ -7,7 +7,7 @@ description: >-
 
 # Codex Worker
 
-Delegate substantial work to local `codex exec` using the launcher script in `./scripts/` and verify its output before accepting. Optional task-spec templates live in `./resources/` (`implementation-task.md`, `bugfix-task.md`, `research-task.md`).
+Delegate substantial work to local `codex exec` using the launcher script in `./scripts/` and verify its output before accepting.
 
 ## How to Run
 
@@ -26,11 +26,11 @@ bash "<skill-dir>/scripts/run-codex.sh" --work-dir "<workspace-abs-path>" --spec
 ```
 
 ### Flags & Launcher Behavior
-- `-Sandbox` / `--sandbox`: default `read-only` (`read-only|workspace-write|danger-full-access`). Applies to the Codex child process; the launcher still creates/overwrites task artifacts under `.codex-tasks/` and appends `.codex-tasks/` to `.git/info/exclude`.
+- `-Sandbox` / `--sandbox`: default `read-only` (`read-only|workspace-write|danger-full-access`). Applies to the Codex child process; the launcher still creates/overwrites task artifacts under `.codex-tasks/` (it never edits a real repo's `.git/info/exclude` — `.codex-tasks/` is filtered out of snapshots directly).
 - `-Model`, `-ReasoningEffort`: both default to `""`, inheriting `~/.codex/config.toml`; pass explicitly only to override.
 - `-SessionId <uuid>` (targets a specific session) or `-ResumeLast` (single-thread rework); mutually exclusive. Same-worktree writes must be serialized — use separate Git worktrees for concurrent write tasks.
-- `-SkipGitCheck`: required for non-Git directories (no `.patch` snapshot is exported without Git). Also supports `-Image`, `-LogFile`, `-DiffFile`, `-StreamOutput`.
-- Outputs: raw execution log goes to `.codex-tasks/<task-id>.log`, final reply to `<SummaryFile>` via `--output-last-message`, and receipt prints `Session: <uuid>` (best effort from log header). Write runs snapshot the worktree before/after and export the run-window delta to `.codex-tasks/<task-id>.patch` (warning explicitly if Git snapshot/diff fails).
+- `-SkipGitCheck`: required for non-Git directories. Write runs still snapshot via a temporary `--git-dir` in the OS temp dir and export `.patch` without creating `.git` in `<WorkDir>`. Also supports `-Image`, `-LogFile`, `-DiffFile`, `-StreamOutput`.
+- Outputs: raw execution log goes to `.codex-tasks/<task-id>.log`, final reply to `<SummaryFile>` via `--output-last-message`, and receipt prints `Session: <uuid>` (best effort from log header). Write runs snapshot before/after and export the run-window delta (with `--binary`, even when Codex exits non-zero) to `.codex-tasks/<task-id>.patch`, warning explicitly if snapshots fail or files > 1 MiB are skipped. Output paths must not collide with each other or `-SpecFile`.
 
 ## Practical Guardrails
 - **Keep Codex out of Git history**: Tell Codex in the spec not to run `git commit`, `git push`, `git reset --hard`, or `git checkout --`. The launcher snapshots the worktree before and after to compute `.patch`, so history mutations break diff tracking.
