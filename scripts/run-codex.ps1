@@ -3,9 +3,10 @@ param(
     [Parameter(Mandatory = $true)][string]$SpecFile,
     [Parameter(Mandatory = $true)][string]$SummaryFile,
     [string]$WorkDir = (Get-Location).Path,
-    [ValidateSet("read-only", "workspace-write", "danger-full-access")][string]$Sandbox = "workspace-write",
-    [string]$Model = "gpt-6.3-astra",
-    [ValidateSet("", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")][string]$ReasoningEffort = "medium",
+    [ValidateSet("read-only", "workspace-write", "danger-full-access")][string]$Sandbox = "read-only",
+    [string]$Model = "",
+    [string]$ReasoningEffort = "",
+    [string]$SessionId = "",
     [switch]$ResumeLast,
     [switch]$SkipGitCheck,
     [string[]]$Image = @(),
@@ -76,10 +77,12 @@ function Get-TreeSnapshot([string]$GitRoot, [string]$TmpDir, [int64]$MaxBytes = 
         $realIdx = Resolve-GitPath $GitRoot "index"
         if ($realIdx -and (Test-Path -LiteralPath $realIdx -PathType Leaf)) { [System.IO.File]::Copy($realIdx, $tmpIdx, $true) }
         $env:GIT_INDEX_FILE = $tmpIdx
-        [void](Invoke-GitRaw $GitRoot "add -u --")
+        $addU = Invoke-GitRaw $GitRoot "add -u --"
+        if ($addU.Code -ne 0) { return $null }
 
         $u = Invoke-GitRaw $GitRoot "ls-files --others --exclude-standard -z"
-        if ($u.Code -eq 0 -and $u.Out) {
+        if ($u.Code -ne 0) { return $null }
+        if ($u.Out) {
             $ms = [System.IO.MemoryStream]::new()
             try {
                 foreach ($rel in ($u.Out -split "`0")) {
@@ -91,7 +94,8 @@ function Get-TreeSnapshot([string]$GitRoot, [string]$TmpDir, [int64]$MaxBytes = 
                 }
                 if ($ms.Length -gt 0) {
                     [System.IO.File]::WriteAllBytes($psFile, $ms.ToArray())
-                    [void](Invoke-GitRaw $GitRoot "add --pathspec-from-file=`"$psFile`" --pathspec-file-nul")
+                    $addNew = Invoke-GitRaw $GitRoot "add --pathspec-from-file=`"$psFile`" --pathspec-file-nul"
+                    if ($addNew.Code -ne 0) { return $null }
                 }
             } finally { $ms.Dispose() }
         }
@@ -188,6 +192,13 @@ function Resolve-CodexExecutable {
     return $bestPath
 }
 
+# 0. Validate mutually exclusive resume flags before resolving CLI
+if ($ResumeLast -and $SessionId) {
+    [Console]::Error.WriteLine("[CODEX-WORKER] Use either -SessionId or -ResumeLast, not both.")
+    exit 2
+}
+$isResume = [bool]($ResumeLast -or $SessionId)
+
 # 1. Resolve Codex CLI (prefer highest installed version)
 $codexExe = Resolve-CodexExecutable
 if (-not $codexExe) { Write-Error "[CODEX-WORKER] Could not locate codex executable."; exit 127 }
@@ -231,19 +242,25 @@ if ($gitRoot) {
         if ($lines -notcontains ".codex-tasks/") { Add-Content -LiteralPath $excl -Value "`n# Antigravity codex-worker task artifacts`n.codex-tasks/" -Encoding UTF8 }
     }
     if ($Sandbox -ne "read-only") {
-        if (-not $ResumeLast) { $preDirty = Get-DirtyPaths $gitRoot }
+        if (-not $isResume) { $preDirty = Get-DirtyPaths $gitRoot }
         $beforeTree = Get-TreeSnapshot $gitRoot $summaryDir
     }
 }
 
 # 4. Build args & run Codex (offloading stdout/stderr to LogFile)
 $codexArgs = @("exec", "--cd", $WorkDir, "--sandbox", $Sandbox, "--color", "never")
-if ($ResumeLast)      { $codexArgs += @("resume", "--last") }
 if ($SkipGitCheck)    { $codexArgs += "--skip-git-repo-check" }
 if ($Model)           { $codexArgs += @("--model", $Model) }
 if ($ReasoningEffort) { $codexArgs += @("-c", "model_reasoning_effort=`"$ReasoningEffort`"") }
 foreach ($img in $Image) { if ($img) { $codexArgs += @("--image", [System.IO.Path]::GetFullPath($img)) } }
-$codexArgs += @("--output-last-message", $SummaryFile, "-")
+$codexArgs += @("--output-last-message", $SummaryFile)
+if ($SessionId) {
+    $codexArgs += @("resume", $SessionId, "-")
+} elseif ($ResumeLast) {
+    $codexArgs += @("resume", "--last", "-")
+} else {
+    $codexArgs += "-"
+}
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 Push-Location -LiteralPath $WorkDir
@@ -273,33 +290,49 @@ if ($exitCode -ne 0) {
     exit $exitCode
 }
 
+$sessionIdOut = $SessionId
+if (-not $sessionIdOut -and (Test-Path -LiteralPath $LogFile -PathType Leaf)) {
+    foreach ($line in (Get-Content -LiteralPath $LogFile -TotalCount 80 -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*session id:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*$') {
+            $sessionIdOut = $Matches[1]
+            break
+        }
+    }
+}
+
 Write-Host "[CODEX-WORKER] Status  : OK (exit 0, ${sec}s)"
 Write-Host "[CODEX-WORKER] WorkDir : $WorkDir"
-Write-Host "[CODEX-WORKER] Sandbox : $Sandbox | ResumeLast: $ResumeLast | Model: $(if ($Model) { $Model } else { '(default)' }) | Effort: $(if ($ReasoningEffort) { $ReasoningEffort } else { '(default)' })"
+Write-Host "[CODEX-WORKER] Sandbox : $Sandbox | Resume: $isResume | Session: $(if ($sessionIdOut) { $sessionIdOut } else { '(unknown)' }) | Model: $(if ($Model) { $Model } else { '(config)' }) | Effort: $(if ($ReasoningEffort) { $ReasoningEffort } else { '(config)' })"
 Write-Host "[CODEX-WORKER] Log     : $LogFile"
 Write-Host "[CODEX-WORKER] Summary : $(if (Test-Path -LiteralPath $SummaryFile -PathType Leaf) { $SummaryFile } else { "(warning: not created at $SummaryFile)" })"
 
 if ($beforeTree -and $gitRoot) {
     $afterTree = Get-TreeSnapshot $gitRoot $summaryDir
-    if ($afterTree -eq $beforeTree) {
+    if (-not $afterTree) {
+        Write-Host "[CODEX-WORKER] Diff    : (warning: failed to snapshot post-run tree; inspect git status)"
+    } elseif ($afterTree -eq $beforeTree) {
         Write-Host "[CODEX-WORKER] Diff    : (no workspace changes)"
-    } elseif ($afterTree) {
-        [void](Invoke-GitRaw $gitRoot "diff --no-ext-diff --no-color --output=`"$DiffFile`" $beforeTree $afterTree")
-        $stat = (Invoke-GitRaw $gitRoot "diff --no-ext-diff --no-color --stat=100,80 $beforeTree $afterTree").Out.TrimEnd("`r", "`n")
-        $statLines = if ($stat) { @($stat -split "`r?`n") } else { @() }
-        Write-Host "[CODEX-WORKER] Diff    : $DiffFile ($(if ($statLines.Count) { $statLines[-1].Trim() } else { 'changes recorded' }))"
-        if (-not $ResumeLast -and $preDirty -and $preDirty.Count -gt 0) {
-            $ch = Invoke-GitRaw $gitRoot "diff --name-only --no-ext-diff -z $beforeTree $afterTree"
-            $ov = @($ch.Out -split "`0" | Where-Object { $_ -and $preDirty.Contains($_) })
-            if ($ov.Count -gt 0) { Write-Host "[CODEX-WORKER] Overlap : $($ov -join ', ') (had pre-existing uncommitted changes; pause auto-commit)" }
-        }
-        if ($statLines.Count -gt 0) {
-            Write-Host "--- Net Delta vs Pre-Run Snapshot ---"
-            if ($statLines.Count -gt 41) {
-                $statLines[0..39] | ForEach-Object { Write-Host $_ }
-                Write-Host " ... ($($statLines.Count - 41) more files; see $DiffFile)"
-                Write-Host $statLines[-1]
-            } else { $statLines | ForEach-Object { Write-Host $_ } }
+    } else {
+        $diffRes = Invoke-GitRaw $gitRoot "diff --no-ext-diff --no-color --output=`"$DiffFile`" $beforeTree $afterTree"
+        if ($diffRes.Code -ne 0) {
+            Write-Host "[CODEX-WORKER] Diff    : (warning: failed to generate $DiffFile; exit $($diffRes.Code))"
+        } else {
+            $stat = (Invoke-GitRaw $gitRoot "diff --no-ext-diff --no-color --stat=100,80 $beforeTree $afterTree").Out.TrimEnd("`r", "`n")
+            $statLines = if ($stat) { @($stat -split "`r?`n") } else { @() }
+            Write-Host "[CODEX-WORKER] Diff    : $DiffFile ($(if ($statLines.Count) { $statLines[-1].Trim() } else { 'changes recorded' }))"
+            if (-not $isResume -and $preDirty -and $preDirty.Count -gt 0) {
+                $ch = Invoke-GitRaw $gitRoot "diff --name-only --no-ext-diff -z $beforeTree $afterTree"
+                $ov = @($ch.Out -split "`0" | Where-Object { $_ -and $preDirty.Contains($_) })
+                if ($ov.Count -gt 0) { Write-Host "[CODEX-WORKER] Overlap : $($ov -join ', ') (had pre-existing uncommitted changes; pause auto-commit)" }
+            }
+            if ($statLines.Count -gt 0) {
+                Write-Host "--- Net Delta vs Pre-Run Snapshot ---"
+                if ($statLines.Count -gt 41) {
+                    $statLines[0..39] | ForEach-Object { Write-Host $_ }
+                    Write-Host " ... ($($statLines.Count - 41) more files; see $DiffFile)"
+                    Write-Host $statLines[-1]
+                } else { $statLines | ForEach-Object { Write-Host $_ } }
+            }
         }
     }
 }

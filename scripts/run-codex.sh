@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SPEC_FILE=""; SUMMARY_FILE=""; WORK_DIR="$(pwd)"; SANDBOX="workspace-write"
-MODEL="gpt-6.3-astra"; REASONING_EFFORT="medium"
-RESUME_LAST=0; SKIP_GIT_CHECK=0; IMAGES=(); LOG_FILE=""; DIFF_FILE=""; STREAM_OUTPUT=0
+SPEC_FILE=""; SUMMARY_FILE=""; WORK_DIR="$(pwd)"; SANDBOX="read-only"
+MODEL=""; REASONING_EFFORT=""
+SESSION_ID=""; RESUME_LAST=0; SKIP_GIT_CHECK=0; IMAGES=(); LOG_FILE=""; DIFF_FILE=""; STREAM_OUTPUT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -13,6 +13,7 @@ while [[ $# -gt 0 ]]; do
     --sandbox)          SANDBOX="$2"; shift 2 ;;
     --model)            MODEL="$2"; shift 2 ;;
     --reasoning-effort) REASONING_EFFORT="$2"; shift 2 ;;
+    --session-id)       SESSION_ID="$2"; shift 2 ;;
     --resume-last)      RESUME_LAST=1; shift ;;
     --skip-git-check)   SKIP_GIT_CHECK=1; shift ;;
     --image)            IMAGES+=("$2"); shift 2 ;;
@@ -24,6 +25,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$SPEC_FILE" && -n "$SUMMARY_FILE" ]] || { echo "[CODEX-WORKER] --spec-file and --summary-file are required." >&2; exit 2; }
+[[ -n "$SESSION_ID" && "$RESUME_LAST" -eq 1 ]] && { echo "[CODEX-WORKER] Use either --session-id or --resume-last, not both." >&2; exit 2; }
+IS_RESUME=0
+[[ -n "$SESSION_ID" || "$RESUME_LAST" -eq 1 ]] && IS_RESUME=1
+
+abs_path() {
+  case "$1" in
+    /*) printf '%s' "$1" ;;
+    *)  printf '%s/%s' "$(pwd)" "$1" ;;
+  esac
+}
 
 companion_path() {
   case "$1" in
@@ -47,7 +58,7 @@ snapshot_tree() {
   real_idx="$(git_path "$root" "index" || true)"
   [[ -n "$real_idx" && -f "$real_idx" ]] && cp "$real_idx" "$idx"
 
-  GIT_INDEX_FILE="$idx" git -C "$root" add -u -- >/dev/null 2>&1 || true
+  GIT_INDEX_FILE="$idx" git -C "$root" add -u -- >/dev/null 2>&1 || { rm -f "$idx"; return 1; }
   while IFS= read -r -d '' rel; do
     [[ -z "$rel" ]] && continue
     full="$root/$rel"
@@ -59,7 +70,9 @@ snapshot_tree() {
     fi
   done < <(git -C "$root" -c core.quotepath=false ls-files --others --exclude-standard -z 2>/dev/null || true)
 
-  (( ${#eligible[@]} > 0 )) && printf '%s\0' "${eligible[@]}" | GIT_INDEX_FILE="$idx" xargs -0 git -C "$root" add -- >/dev/null 2>&1 || true
+  if (( ${#eligible[@]} > 0 )); then
+    printf '%s\0' "${eligible[@]}" | GIT_INDEX_FILE="$idx" xargs -0 git -C "$root" add -- >/dev/null 2>&1 || { rm -f "$idx"; return 1; }
+  fi
   sha="$(GIT_INDEX_FILE="$idx" git -C "$root" write-tree 2>/dev/null || true)"
   rm -f "$idx"
   [[ -n "$sha" ]] && printf '%s' "$sha"
@@ -100,11 +113,16 @@ resolve_codex_bin() {
 CODEX_BIN="$(resolve_codex_bin || true)"
 [[ -n "$CODEX_BIN" ]] || { echo "[CODEX-WORKER] Could not locate codex executable in PATH." >&2; exit 127; }
 
+WORK_DIR="$(abs_path "$WORK_DIR")"
+SPEC_FILE="$(abs_path "$SPEC_FILE")"
+SUMMARY_FILE="$(abs_path "$SUMMARY_FILE")"
 [[ -d "$WORK_DIR" ]]  || { echo "[CODEX-WORKER] WorkDir not found: $WORK_DIR" >&2; exit 2; }
 [[ -s "$SPEC_FILE" ]] || { echo "[CODEX-WORKER] SpecFile missing or empty: $SPEC_FILE" >&2; exit 2; }
 
 [[ -z "$LOG_FILE" ]]  && LOG_FILE="$(companion_path "$SUMMARY_FILE" ".log")"
 [[ -z "$DIFF_FILE" ]] && DIFF_FILE="$(companion_path "$SUMMARY_FILE" ".patch")"
+LOG_FILE="$(abs_path "$LOG_FILE")"
+DIFF_FILE="$(abs_path "$DIFF_FILE")"
 SUMMARY_DIR="$(dirname "$SUMMARY_FILE")"
 mkdir -p "$SUMMARY_DIR" "$(dirname "$LOG_FILE")" "$(dirname "$DIFF_FILE")"
 rm -f "$SUMMARY_FILE" "$LOG_FILE" "$DIFF_FILE"
@@ -121,7 +139,7 @@ if [[ -n "$GIT_ROOT" ]]; then
     [[ -f "$EXCL" ]] && grep -qxF ".codex-tasks/" "$EXCL" || printf "\n# Antigravity codex-worker task artifacts\n.codex-tasks/\n" >> "$EXCL"
   fi
   if [[ "$SANDBOX" != "read-only" ]]; then
-    if [[ "$RESUME_LAST" -eq 0 ]]; then
+    if [[ "$IS_RESUME" -eq 0 ]]; then
       while IFS= read -r -d '' e; do
         (( ${#e} < 4 )) && continue
         PRE_DIRTY+=("${e:3}")
@@ -135,12 +153,18 @@ if [[ -n "$GIT_ROOT" ]]; then
 fi
 
 ARGS=("exec" "--cd" "$WORK_DIR" "--sandbox" "$SANDBOX" "--color" "never")
-[[ "$RESUME_LAST" -eq 1 ]]    && ARGS+=("resume" "--last")
 [[ "$SKIP_GIT_CHECK" -eq 1 ]] && ARGS+=("--skip-git-repo-check")
 [[ -n "$MODEL" ]]             && ARGS+=("--model" "$MODEL")
 [[ -n "$REASONING_EFFORT" ]]  && ARGS+=("-c" "model_reasoning_effort=\"$REASONING_EFFORT\"")
-for img in "${IMAGES[@]}"; do ARGS+=("--image" "$img"); done
-ARGS+=("--output-last-message" "$SUMMARY_FILE" "-")
+for img in "${IMAGES[@]}"; do ARGS+=("--image" "$(abs_path "$img")"); done
+ARGS+=("--output-last-message" "$SUMMARY_FILE")
+if [[ -n "$SESSION_ID" ]]; then
+  ARGS+=("resume" "$SESSION_ID" "-")
+elif [[ "$RESUME_LAST" -eq 1 ]]; then
+  ARGS+=("resume" "--last" "-")
+else
+  ARGS+=("-")
+fi
 
 START_TS="$(date +%s)"; EXIT_CODE=0
 set +e
@@ -162,22 +186,30 @@ if [[ "$EXIT_CODE" -ne 0 ]]; then
   exit "$EXIT_CODE"
 fi
 
+SESSION_OUT="$SESSION_ID"
+if [[ -z "$SESSION_OUT" && -f "$LOG_FILE" ]]; then
+  SESSION_OUT="$(head -n 80 "$LOG_FILE" | sed -nE 's/^[[:space:]]*session id:[[:space:]]*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})[[:space:]]*$/\1/p' | head -n 1 || true)"
+fi
+
 echo "[CODEX-WORKER] Status  : OK (exit 0, ${ELAPSED}s)"
 echo "[CODEX-WORKER] WorkDir : $WORK_DIR"
-echo "[CODEX-WORKER] Sandbox : $SANDBOX | ResumeLast: $RESUME_LAST | Model: ${MODEL:-(default)} | Effort: ${REASONING_EFFORT:-(default)}"
+echo "[CODEX-WORKER] Sandbox : $SANDBOX | Resume: $IS_RESUME | Session: ${SESSION_OUT:-(unknown)} | Model: ${MODEL:-(config)} | Effort: ${REASONING_EFFORT:-(config)}"
 echo "[CODEX-WORKER] Log     : $LOG_FILE"
 [[ -f "$SUMMARY_FILE" ]] && echo "[CODEX-WORKER] Summary : $SUMMARY_FILE" || echo "[CODEX-WORKER] Summary : (warning: not created at $SUMMARY_FILE)"
 
 if [[ -n "$BEFORE_TREE" && -n "$GIT_ROOT" ]]; then
   AFTER_TREE="$(snapshot_tree "$GIT_ROOT" "$SUMMARY_DIR" || true)"
-  if [[ "$AFTER_TREE" == "$BEFORE_TREE" ]]; then
+  if [[ -z "$AFTER_TREE" ]]; then
+    echo "[CODEX-WORKER] Diff    : (warning: failed to snapshot post-run tree; inspect git status)"
+  elif [[ "$AFTER_TREE" == "$BEFORE_TREE" ]]; then
     echo "[CODEX-WORKER] Diff    : (no workspace changes)"
-  elif [[ -n "$AFTER_TREE" ]]; then
-    git -C "$GIT_ROOT" -c core.quotepath=false diff --no-ext-diff --no-color --output="$DIFF_FILE" "$BEFORE_TREE" "$AFTER_TREE" 2>/dev/null || true
+  elif ! git -C "$GIT_ROOT" -c core.quotepath=false diff --no-ext-diff --no-color --output="$DIFF_FILE" "$BEFORE_TREE" "$AFTER_TREE" 2>/dev/null; then
+    echo "[CODEX-WORKER] Diff    : (warning: failed to generate $DIFF_FILE)"
+  else
     STAT_OUT="$(git -C "$GIT_ROOT" -c core.quotepath=false diff --no-ext-diff --no-color --stat=100,80 "$BEFORE_TREE" "$AFTER_TREE" 2>/dev/null || true)"
     STAT_SUM="$(printf '%s\n' "$STAT_OUT" | tail -n 1 | sed 's/^[[:space:]]*//')"
     echo "[CODEX-WORKER] Diff    : $DIFF_FILE (${STAT_SUM:-changes recorded})"
-    if [[ "$RESUME_LAST" -eq 0 && "${#PRE_DIRTY[@]}" -gt 0 ]]; then
+    if [[ "$IS_RESUME" -eq 0 && "${#PRE_DIRTY[@]}" -gt 0 ]]; then
       OV_STR=""
       while IFS= read -r -d '' ch; do
         [[ -z "$ch" ]] && continue

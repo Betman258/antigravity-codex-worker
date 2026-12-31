@@ -44,19 +44,24 @@ Resolve `<skill-dir>` (directory of this `SKILL.md`) and `<workspace-abs-path>` 
 - **macOS / Linux (`bash`)**: [run-codex.sh](./scripts/run-codex.sh)
 
 ```powershell
-# Windows — Implementation / Bugfix (use -Sandbox read-only for audits):
-pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/run-codex.ps1" -WorkDir "<workspace-abs-path>" -SpecFile "<workspace-abs-path>/.codex-tasks/<task-id>-spec.md" -SummaryFile "<workspace-abs-path>/.codex-tasks/<task-id>-summary.md" -Sandbox workspace-write
+# Windows — Read-only (default; applies to the Codex child process):
+pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/run-codex.ps1" -WorkDir "<workspace-abs-path>" -SpecFile "<workspace-abs-path>/.codex-tasks/<task-id>-spec.md" -SummaryFile "<workspace-abs-path>/.codex-tasks/<task-id>-summary.md"
+
+# Windows — Write / Build / Test (use danger-full-access explicitly when unelevated workspace-write blocks tools):
+pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/run-codex.ps1" -WorkDir "<workspace-abs-path>" -SpecFile "<workspace-abs-path>/.codex-tasks/<task-id>-spec.md" -SummaryFile "<workspace-abs-path>/.codex-tasks/<task-id>-summary.md" -Sandbox danger-full-access
 ```
 ```bash
-# macOS / Linux:
+# macOS / Linux (omit --sandbox for read-only default):
 bash "<skill-dir>/scripts/run-codex.sh" --work-dir "<workspace-abs-path>" --spec-file "<workspace-abs-path>/.codex-tasks/<task-id>-spec.md" --summary-file "<workspace-abs-path>/.codex-tasks/<task-id>-summary.md" --sandbox workspace-write
 ```
 
-- **Execution**: Set `WaitMsBeforeAsync: 10000` (and `BypassSandbox: true` if your tool schema exposes it, ONLY on this dispatch call). Once backgrounded, stop calling tools and wait.
-- **Launcher defaults**: Offloads streaming logs to `.codex-tasks/<task-id>.log`, returns a compact receipt with net-delta `--stat` + `.codex-tasks/<task-id>.patch` (and last 40 log lines on error).
+- **Execution**: Set `WaitMsBeforeAsync: 10000`. Once backgrounded, stop calling tools and wait.
+- **Launcher defaults**: Offloads streaming logs to `.codex-tasks/<task-id>.log`, writes the final message to `<SummaryFile>` via `--output-last-message`, and prints `Session: <uuid>` (best effort from log header). Write runs also export the worktree delta during the run to `.codex-tasks/<task-id>.patch` (and last 40 log lines on error). The launcher itself still creates/overwrites task artifacts under `.codex-tasks/` and appends `.codex-tasks/` to `.git/info/exclude` even in `read-only` mode.
 - **Optional flags** (`--kebab-case` in `.sh`):
-  - `-Model` (default `gpt-6.3-astra`), `-ReasoningEffort` (default `medium`; supports `minimal|low|medium|high|xhigh|max|ultra|persistent`; pass `""` to fall back to `~/.codex/config.toml`).
-  - `-ResumeLast` (Stage 5 rework; emits rework-only `.patch`), `-SkipGitCheck`, `-Image`, `-LogFile`, `-DiffFile`, `-StreamOutput`.
+  - `-Sandbox` (default `read-only`; accepts `read-only|workspace-write|danger-full-access`).
+  - `-Model`, `-ReasoningEffort` (both default to `""`, inheriting `~/.codex/config.toml`).
+  - `-SessionId <uuid>` (targets a specific session) or `-ResumeLast` (single-thread rework; mutually exclusive with `-SessionId`). Serialize writes within one worktree; use separate Git worktrees for concurrent write tasks.
+  - `-SkipGitCheck`, `-Image`, `-LogFile`, `-DiffFile`, `-StreamOutput`.
 
 ### Stage 4: REVIEW (Tiered Independent Acceptance)
 Never trust Codex's summary alone (run in Standard Sandbox Mode):
@@ -67,7 +72,7 @@ Never trust Codex's summary alone (run in Standard Sandbox Mode):
 3. **Independent Verification**: Run tests/typecheck/linter yourself (prefer concise/quiet flags like `-q`).
 
 ### Stage 5: VERDICT (Rework or Safe Auto-Commit)
-- **If Review Fails**: Write concrete `file:line` feedback to `<workspace>/.codex-tasks/<task-id>-rework-1.md`, re-run with `-ResumeLast` (summary: `<task-id>-rework-1-summary.md`), and repeat Stage 4 (max **2** auto-rework rounds before escalating).
+- **If Review Fails**: Write concrete `file:line` feedback to `<workspace>/.codex-tasks/<task-id>-rework-1.md`, re-run with `-SessionId <uuid>` (or `-ResumeLast` for single-thread work; summary: `<task-id>-rework-1-summary.md`, plus explicit `-Sandbox` if edits are needed), and repeat Stage 4 (max **2** auto-rework rounds before escalating).
 - **If Review Passes**:
   1. **Scoped Auto-Commit** (write tasks in a Git repo, unless user opted out): Collect all files touched by Codex across initial + rework runs. Verify `git diff --cached --name-only` is empty **and** no task file overlaps with Pre-Flight dirty/untracked files (or launcher `Overlap` warning). If safe and changes exist, run `git add -- <task-files>` and `git commit -m "<conventional message>"` (**never** `git push`). If overlap or pre-staged files exist, skip auto-commit and list the conflicting paths.
   2. **Concise Report**: Design summary, changed files, independent review/test results, and commit hash (or reason commit was skipped).
