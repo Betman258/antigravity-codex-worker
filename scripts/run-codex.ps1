@@ -61,7 +61,7 @@ function Invoke-GitRaw([string]$Dir, [string[]]$GitArgs, [string]$GitDir = "", [
 function Get-TreeSnapshot([string]$Root, [string]$TmpDir, [int64]$MaxBytes = 1048576, [string]$GitDir = "") {
     $id = [System.Guid]::NewGuid().ToString("N")
     $tmpIdx = Join-Path $TmpDir "codex-snap-$id.idx"
-    $psFile = Join-Path $TmpDir "codex-snap-$id.paths"
+    $pathspecFile = Join-Path $TmpDir "codex-snap-$id.paths"
     $hadIdx = Test-Path Env:GIT_INDEX_FILE; $prevIdx = $env:GIT_INDEX_FILE
     $skippedLarge = 0
     try {
@@ -97,8 +97,8 @@ function Get-TreeSnapshot([string]$Root, [string]$TmpDir, [int64]$MaxBytes = 104
                     }
                 }
                 if ($ms.Length -gt 0) {
-                    [System.IO.File]::WriteAllBytes($psFile, $ms.ToArray())
-                    $addNew = Invoke-GitRaw $Root @("add", "--pathspec-from-file=$psFile", "--pathspec-file-nul") $GitDir -LiteralPathspecs
+                    [System.IO.File]::WriteAllBytes($pathspecFile, $ms.ToArray())
+                    $addNew = Invoke-GitRaw $Root @("add", "--pathspec-from-file=$pathspecFile", "--pathspec-file-nul") $GitDir -LiteralPathspecs
                     if ($addNew.Code -ne 0) { return @{ Sha = $null; Err = $addNew.Err; SkippedLarge = $skippedLarge } }
                 }
             } finally { $ms.Dispose() }
@@ -113,7 +113,7 @@ function Get-TreeSnapshot([string]$Root, [string]$TmpDir, [int64]$MaxBytes = 104
         return @{ Sha = $null; Err = $_.Exception.Message; SkippedLarge = $skippedLarge }
     } finally {
         if ($hadIdx) { $env:GIT_INDEX_FILE = $prevIdx } else { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue }
-        Remove-Item -LiteralPath $tmpIdx, $psFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmpIdx, $pathspecFile -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -154,46 +154,49 @@ $specContent = Get-Content -LiteralPath $SpecFile -Raw -Encoding UTF8
 if ([string]::IsNullOrWhiteSpace($specContent)) { [Console]::Error.WriteLine("[CODEX-WORKER] SpecFile is empty: $SpecFile"); exit 2 }
 
 foreach ($outPath in $outPaths) {
-    $d = Split-Path -Parent $outPath
-    if ($d -and -not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
-    if (Test-Path -LiteralPath $outPath) { Remove-Item -LiteralPath $outPath -Force }
-}
-
-# 3. Pre-run snapshot (never modifies real repo's .git/info/exclude; non-Git uses temp bare --git-dir)
-$gitRoot = $null; $tmpGitDir = ""; $snapRoot = $null; $beforeSnap = $null; $snapWarn = ""
-$hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
-if ($hasGit) {
-    $inTree = Invoke-GitRaw $WorkDir @("rev-parse", "--is-inside-work-tree")
-    if ($inTree.Code -eq 0 -and $inTree.Out.Trim() -eq "true") {
-        $top = Invoke-GitRaw $WorkDir @("rev-parse", "--show-toplevel")
-        if ($top.Code -eq 0 -and -not [string]::IsNullOrWhiteSpace($top.Out)) {
-            $gitRoot = [System.IO.Path]::GetFullPath($top.Out.Trim())
-        }
+    if (Test-Path -LiteralPath $outPath -PathType Container) {
+        [Console]::Error.WriteLine("[CODEX-WORKER] Output path is a directory: $outPath")
+        exit 2
     }
 }
+foreach ($outPath in $outPaths) {
+    $d = Split-Path -Parent $outPath
+    if ($d -and -not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+    if (Test-Path -LiteralPath $outPath -PathType Leaf) { Remove-Item -LiteralPath $outPath -Force }
+}
 
+# 3. Pre-run snapshot (only for write runs; never modifies real repo's .git/info/exclude)
+$gitRoot = $null; $tmpGitDir = ""; $snapRoot = $null; $beforeSnap = $null; $snapWarn = ""
 $tmpRoot = [System.IO.Path]::GetTempPath()
 $exitCode = 0
 try {
     if ($trackDiff) {
+        $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
         if (-not $hasGit) {
             $snapWarn = "git not found in PATH; diff unavailable"
-        } elseif ($gitRoot) {
-            $snapRoot = $gitRoot
-            $beforeSnap = Get-TreeSnapshot $snapRoot $tmpRoot
-            if (-not $beforeSnap.Sha) { $snapWarn = "pre-run snapshot failed: $($beforeSnap.Err.Trim())" }
         } else {
-            $tmpGitDir = Join-Path $tmpRoot ("codex-nogit-" + [System.Guid]::NewGuid().ToString("N"))
-            New-Item -ItemType Directory -Path $tmpGitDir -Force | Out-Null
-            $initRes = Invoke-GitRaw $WorkDir @("init", "--bare", $tmpGitDir)
-            if ($initRes.Code -eq 0) {
-                $snapRoot = $WorkDir
-                $beforeSnap = Get-TreeSnapshot $snapRoot $tmpRoot 1048576 $tmpGitDir
-                if (-not $beforeSnap.Sha) { $snapWarn = "pre-run snapshot failed: $($beforeSnap.Err.Trim())" }
+            $inTree = Invoke-GitRaw $WorkDir @("rev-parse", "--is-inside-work-tree")
+            if ($inTree.Code -eq 0 -and $inTree.Out.Trim() -eq "true") {
+                $top = Invoke-GitRaw $WorkDir @("rev-parse", "--show-toplevel")
+                if ($top.Code -eq 0 -and -not [string]::IsNullOrWhiteSpace($top.Out)) {
+                    $gitRoot = [System.IO.Path]::GetFullPath($top.Out.Trim())
+                }
+            }
+            if ($gitRoot) {
+                $snapRoot = $gitRoot
             } else {
-                $snapWarn = "temp git init failed: $($initRes.Err.Trim())"
-                Remove-Item -LiteralPath $tmpGitDir -Recurse -Force -ErrorAction SilentlyContinue
-                $tmpGitDir = ""
+                $tmpGitDir = Join-Path $tmpRoot ("codex-nogit-" + [System.Guid]::NewGuid().ToString("N"))
+                New-Item -ItemType Directory -Path $tmpGitDir -Force | Out-Null
+                $initRes = Invoke-GitRaw $WorkDir @("init", "--bare", $tmpGitDir)
+                if ($initRes.Code -eq 0) {
+                    $snapRoot = $WorkDir
+                } else {
+                    $snapWarn = "temp git init failed: $($initRes.Err.Trim())"
+                }
+            }
+            if ($snapRoot) {
+                $beforeSnap = Get-TreeSnapshot $snapRoot $tmpRoot -GitDir $tmpGitDir
+                if (-not $beforeSnap.Sha) { $snapWarn = "pre-run snapshot failed: $($beforeSnap.Err.Trim())" }
             }
         }
     }
@@ -216,6 +219,7 @@ try {
     try {
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
         try {
+            $global:LASTEXITCODE = 1
             $specContent | & $codexExe @codexArgs 2>&1 | ForEach-Object { "$_" } | Out-File -LiteralPath $LogFile -Encoding utf8
             $exitCode = $LASTEXITCODE
         } finally { $ErrorActionPreference = $prevEap }
@@ -249,13 +253,16 @@ try {
     if ($snapWarn) {
         Write-Host "[CODEX-WORKER] Diff    : (warning: $snapWarn)"
     } elseif ($beforeSnap -and $beforeSnap.Sha -and $snapRoot) {
-        $afterSnap = Get-TreeSnapshot $snapRoot $tmpRoot 1048576 $tmpGitDir
+        $afterSnap = Get-TreeSnapshot $snapRoot $tmpRoot -GitDir $tmpGitDir
         $maxSkipped = [Math]::Max($beforeSnap.SkippedLarge, $afterSnap.SkippedLarge)
         if (-not $afterSnap.Sha) {
             Write-Host "[CODEX-WORKER] Diff    : (warning: post-run snapshot failed: $($afterSnap.Err.Trim()))"
         } elseif ($afterSnap.Sha -eq $beforeSnap.Sha) {
-            $skipNote = if ($maxSkipped -gt 0) { " (skipped $maxSkipped file(s) > 1 MiB)" } else { "" }
-            Write-Host "[CODEX-WORKER] Diff    : (no workspace changes)$skipNote"
+            if ($maxSkipped -gt 0) {
+                Write-Host "[CODEX-WORKER] Diff    : (patch incomplete: no tracked/small changes; skipped $maxSkipped file(s) > 1 MiB)"
+            } else {
+                Write-Host "[CODEX-WORKER] Diff    : (no workspace changes)"
+            }
         } else {
             $diffRes = Invoke-GitRaw $snapRoot @("diff", "--no-ext-diff", "--no-color", "--binary", "--output=$DiffFile", $beforeSnap.Sha, $afterSnap.Sha) $tmpGitDir
             if ($diffRes.Code -ne 0) {
@@ -264,7 +271,7 @@ try {
                 $statRes = Invoke-GitRaw $snapRoot @("diff", "--no-ext-diff", "--no-color", "--stat=100,80", $beforeSnap.Sha, $afterSnap.Sha) $tmpGitDir
                 $stat = $statRes.Out.TrimEnd("`r", "`n")
                 $statLines = if ($stat) { @($stat -split "`r?`n") } else { @() }
-                $skipNote = if ($maxSkipped -gt 0) { "; skipped $maxSkipped file(s) > 1 MiB" } else { "" }
+                $skipNote = if ($maxSkipped -gt 0) { "; patch incomplete: skipped $maxSkipped file(s) > 1 MiB" } else { "" }
                 Write-Host "[CODEX-WORKER] Diff    : $DiffFile ($(if ($statLines.Count) { $statLines[-1].Trim() } else { 'changes recorded' })$skipNote)"
                 if ($statLines.Count -gt 0) {
                     Write-Host "--- Net Delta vs Pre-Run Snapshot ---"
