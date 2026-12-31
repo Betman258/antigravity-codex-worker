@@ -37,7 +37,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/run-codex.ps1
 
 写入模式靠前后对比算出改动：脚本在 Codex 开跑前和结束后各拍一次快照，有改动就导出 `<task-id>.patch`（里面会包含二进制文件）。就算 Codex 失败退出，脚本也会尝试导出。
 
-拍照产生的临时文件都放在 `%TEMP%` 里，脚本会直接跳过 `.codex-tasks/`，不会改你项目的 `.git/info/exclude`。如果拍照失败，回执会打印 `warning`；如果跳过大于 1 MiB、还没交给 Git 管的新文件，回执会标 `patch incomplete`，这时要人工检查被跳过的文件。
+拍照产生的临时文件都放在 `%TEMP%` 里，脚本会直接跳过 `.codex-tasks/`，不会改你项目的 `.git/info/exclude`。如果拍照失败，回执会打印 `warning`；如果跳过大于 5 MiB、还没交给 Git 管的新文件，回执会标 `patch incomplete`，这时要人工检查被跳过的文件。
 
 ## 派活与验收
 

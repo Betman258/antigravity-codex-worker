@@ -58,7 +58,7 @@ function Invoke-GitRaw([string]$Dir, [string[]]$GitArgs, [string]$GitDir = "", [
     return @{ Code = $p.ExitCode; Out = $out; Err = $err }
 }
 
-function Get-TreeSnapshot([string]$Root, [string]$TmpDir, [int64]$MaxBytes = 1048576, [string]$GitDir = "") {
+function Get-TreeSnapshot([string]$Root, [string]$TmpDir, [int64]$MaxBytes = 5242880, [string]$GitDir = "") {
     $id = [System.Guid]::NewGuid().ToString("N")
     $tmpIdx = Join-Path $TmpDir "codex-snap-$id.idx"
     $pathspecFile = Join-Path $TmpDir "codex-snap-$id.paths"
@@ -259,7 +259,7 @@ try {
             Write-Host "[CODEX-WORKER] Diff    : (warning: post-run snapshot failed: $($afterSnap.Err.Trim()))"
         } elseif ($afterSnap.Sha -eq $beforeSnap.Sha) {
             if ($maxSkipped -gt 0) {
-                Write-Host "[CODEX-WORKER] Diff    : (patch incomplete: no tracked/small changes; skipped $maxSkipped file(s) > 1 MiB)"
+                Write-Host "[CODEX-WORKER] Diff    : (patch incomplete: no tracked/small changes; skipped $maxSkipped file(s) > 5 MiB)"
             } else {
                 Write-Host "[CODEX-WORKER] Diff    : (no workspace changes)"
             }
@@ -271,7 +271,7 @@ try {
                 $statRes = Invoke-GitRaw $snapRoot @("diff", "--no-ext-diff", "--no-color", "--stat=100,80", $beforeSnap.Sha, $afterSnap.Sha) $tmpGitDir
                 $stat = $statRes.Out.TrimEnd("`r", "`n")
                 $statLines = if ($stat) { @($stat -split "`r?`n") } else { @() }
-                $skipNote = if ($maxSkipped -gt 0) { "; patch incomplete: skipped $maxSkipped file(s) > 1 MiB" } else { "" }
+                $skipNote = if ($maxSkipped -gt 0) { "; patch incomplete: skipped $maxSkipped file(s) > 5 MiB" } else { "" }
                 Write-Host "[CODEX-WORKER] Diff    : $DiffFile ($(if ($statLines.Count) { $statLines[-1].Trim() } else { 'changes recorded' })$skipNote)"
                 if ($statLines.Count -gt 0) {
                     Write-Host "--- Net Delta vs Pre-Run Snapshot ---"
