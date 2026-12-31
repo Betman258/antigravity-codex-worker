@@ -7,12 +7,10 @@ param(
     [string]$Model = "",
     [string]$ReasoningEffort = "",
     [string]$SessionId = "",
-    [switch]$ResumeLast,
     [switch]$SkipGitCheck,
     [string[]]$Image = @(),
     [string]$LogFile = "",
-    [string]$DiffFile = "",
-    [switch]$StreamOutput
+    [string]$DiffFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,7 +27,6 @@ function Resolve-CallerPath([string]$Path) {
 }
 
 function Get-CompanionPath([string]$Base, [string]$Ext) {
-    if ($Base -match '-summary\.md$') { return ($Base -replace '-summary\.md$', $Ext) }
     if ($Base -match '\.md$') { return ($Base -replace '\.md$', $Ext) }
     return ($Base + $Ext)
 }
@@ -120,34 +117,27 @@ function Get-TreeSnapshot([string]$Root, [string]$TmpDir, [int64]$MaxBytes = 104
     }
 }
 
-# 0. Validate mutually exclusive resume flags
-if ($ResumeLast -and $SessionId) {
-    [Console]::Error.WriteLine("[CODEX-WORKER] Use either -SessionId or -ResumeLast, not both.")
-    exit 2
-}
-$isResume = [bool]($ResumeLast -or $SessionId)
+# 0. Track resume mode
+$isResume = [bool]$SessionId
 
-# 1. Resolve Codex CLI (honor CODEX_BIN override, otherwise PATH)
-$codexExe = if ($env:CODEX_BIN -and (Test-Path -LiteralPath $env:CODEX_BIN -PathType Leaf)) {
-    $env:CODEX_BIN
-} else {
-    (Get-Command codex -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-}
+# 1. Resolve Codex CLI from PATH
+$codexExe = (Get-Command codex -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (-not $codexExe) {
-    [Console]::Error.WriteLine("[CODEX-WORKER] Could not locate 'codex' in PATH (or CODEX_BIN).")
+    [Console]::Error.WriteLine("[CODEX-WORKER] Could not locate 'codex' in PATH.")
     exit 127
 }
 
 # 2. Validate & resolve paths relative to caller's PowerShell cwd
+$trackDiff   = ($Sandbox -ne "read-only")
 $WorkDir     = Resolve-CallerPath $(if ($WorkDir) { $WorkDir } else { $PWD.ProviderPath })
 $SpecFile    = Resolve-CallerPath $SpecFile
 $SummaryFile = Resolve-CallerPath $SummaryFile
 $LogFile     = Resolve-CallerPath $(if ($LogFile) { $LogFile } else { Get-CompanionPath $SummaryFile ".log" })
-$DiffFile    = Resolve-CallerPath $(if ($DiffFile) { $DiffFile } else { Get-CompanionPath $SummaryFile ".patch" })
+$DiffFile    = if ($trackDiff) { Resolve-CallerPath $(if ($DiffFile) { $DiffFile } else { Get-CompanionPath $SummaryFile ".patch" }) } else { "" }
 if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) { [Console]::Error.WriteLine("[CODEX-WORKER] WorkDir not found: $WorkDir"); exit 2 }
 if (-not (Test-Path -LiteralPath $SpecFile -PathType Leaf))     { [Console]::Error.WriteLine("[CODEX-WORKER] SpecFile not found: $SpecFile"); exit 2 }
 
-$outPaths = @($SummaryFile, $LogFile, $DiffFile)
+$outPaths = if ($trackDiff) { @($SummaryFile, $LogFile, $DiffFile) } else { @($SummaryFile, $LogFile) }
 $seenOut = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($p in $outPaths) {
     if ($p.Equals($SpecFile, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -163,7 +153,6 @@ foreach ($p in $outPaths) {
 $specContent = Get-Content -LiteralPath $SpecFile -Raw -Encoding UTF8
 if ([string]::IsNullOrWhiteSpace($specContent)) { [Console]::Error.WriteLine("[CODEX-WORKER] SpecFile is empty: $SpecFile"); exit 2 }
 
-$summaryDir = Split-Path -Parent $SummaryFile
 foreach ($outPath in $outPaths) {
     $d = Split-Path -Parent $outPath
     if ($d -and -not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -183,25 +172,23 @@ if ($hasGit) {
     }
 }
 
+$tmpRoot = [System.IO.Path]::GetTempPath()
 $exitCode = 0
 try {
-    if ($Sandbox -ne "read-only") {
+    if ($trackDiff) {
         if (-not $hasGit) {
             $snapWarn = "git not found in PATH; diff unavailable"
         } elseif ($gitRoot) {
             $snapRoot = $gitRoot
-            $beforeSnap = Get-TreeSnapshot $snapRoot $summaryDir
+            $beforeSnap = Get-TreeSnapshot $snapRoot $tmpRoot
             if (-not $beforeSnap.Sha) { $snapWarn = "pre-run snapshot failed: $($beforeSnap.Err.Trim())" }
         } else {
-            $tmpGitDir = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-nogit-" + [System.Guid]::NewGuid().ToString("N"))
+            $tmpGitDir = Join-Path $tmpRoot ("codex-nogit-" + [System.Guid]::NewGuid().ToString("N"))
             New-Item -ItemType Directory -Path $tmpGitDir -Force | Out-Null
             $initRes = Invoke-GitRaw $WorkDir @("init", "--bare", $tmpGitDir)
             if ($initRes.Code -eq 0) {
-                $tmpExclDir = Join-Path $tmpGitDir "info"
-                New-Item -ItemType Directory -Path $tmpExclDir -Force | Out-Null
-                Set-Content -LiteralPath (Join-Path $tmpExclDir "exclude") -Value ".codex-tasks/`n" -Encoding UTF8
                 $snapRoot = $WorkDir
-                $beforeSnap = Get-TreeSnapshot $snapRoot $summaryDir 1048576 $tmpGitDir
+                $beforeSnap = Get-TreeSnapshot $snapRoot $tmpRoot 1048576 $tmpGitDir
                 if (-not $beforeSnap.Sha) { $snapWarn = "pre-run snapshot failed: $($beforeSnap.Err.Trim())" }
             } else {
                 $snapWarn = "temp git init failed: $($initRes.Err.Trim())"
@@ -220,8 +207,6 @@ try {
     $codexArgs += @("--output-last-message", $SummaryFile)
     if ($SessionId) {
         $codexArgs += @("resume", $SessionId, "-")
-    } elseif ($ResumeLast) {
-        $codexArgs += @("resume", "--last", "-")
     } else {
         $codexArgs += "-"
     }
@@ -231,12 +216,7 @@ try {
     try {
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
         try {
-            $stream = $specContent | & $codexExe @codexArgs 2>&1 | ForEach-Object { "$_" }
-            if ($StreamOutput) {
-                $stream | Tee-Object -FilePath $LogFile
-            } else {
-                $stream | Out-File -LiteralPath $LogFile -Encoding utf8
-            }
+            $specContent | & $codexExe @codexArgs 2>&1 | ForEach-Object { "$_" } | Out-File -LiteralPath $LogFile -Encoding utf8
             $exitCode = $LASTEXITCODE
         } finally { $ErrorActionPreference = $prevEap }
     } finally { Pop-Location; $sw.Stop() }
@@ -269,7 +249,7 @@ try {
     if ($snapWarn) {
         Write-Host "[CODEX-WORKER] Diff    : (warning: $snapWarn)"
     } elseif ($beforeSnap -and $beforeSnap.Sha -and $snapRoot) {
-        $afterSnap = Get-TreeSnapshot $snapRoot $summaryDir 1048576 $tmpGitDir
+        $afterSnap = Get-TreeSnapshot $snapRoot $tmpRoot 1048576 $tmpGitDir
         $maxSkipped = [Math]::Max($beforeSnap.SkippedLarge, $afterSnap.SkippedLarge)
         if (-not $afterSnap.Sha) {
             Write-Host "[CODEX-WORKER] Diff    : (warning: post-run snapshot failed: $($afterSnap.Err.Trim()))"
