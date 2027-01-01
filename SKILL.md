@@ -44,6 +44,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>/scripts/run-codex.ps1
 - **未获授权时，在任务说明里写明让 Codex 不要执行 `git commit`、`git push`、`git reset --hard` 或 `git checkout --`。** 这些命令会打乱运行前后的快照，导出的补丁就会对不上。主代理自己未经用户要求，也不要执行 `git commit` 或 `git push`。
 - **同一份工作目录里的写入任务必须排队串行。** 需要同时写的话，各自切到独立的 Git worktree 里做。
 - 跑完先看回执里的 `--stat` 了解改了哪些文件，再看 `.patch` 核对具体改动，按第 4、5 节复核和验收；改动太大时可以交给独立子代理看。要返工就带上具体的 `文件:行号`，用 `-SessionId` 接着聊；卡住了就交给用户处理。
+- **中途想追加或改方向**（`codex exec` 是一次性调用，不支持半路插话，也别硬塞 `codex queue` 避免退出竞态）：不急的小补充等跑完后拿回执里的 `Session:` 续聊；必须立刻改方向时，先停掉后台任务，从 `<task-id>.log` 前 80 行的 `session id:` 拿到会话编号，再传 `-SessionId` 接着发新要求。写入任务被中途停掉后，续跑前先看一眼工作区现状（`git status` / `git diff`），确认没有半截改动干扰。
 
 ## 1. 执行与授权
 
